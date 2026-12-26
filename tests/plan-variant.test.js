@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const { planVariant, isRealPartNumber } = require('../lib/plan-variant');
 
 const variant = (over) => ({
-    btiPartNumber: 'OU3000', inventoryQuantity: 0, inventoryPolicy: 'DENY', price: '115.82', compareAtPrice: '115.82',
+    btiPartNumber: 'OU3000', inventoryQuantity: 0, inventoryPolicy: 'DENY', price: '116.99', compareAtPrice: '116.99',
     unitCostAmount: '70.00', outOfStockAction: null, priceAdjustmentPct: null, ...over
 });
 const feed = { available: 7, cost: 70, msrp: 116.99 };
@@ -85,9 +85,9 @@ test('out_of_stock_action other than Make Unavailable: policy untouched', () => 
 });
 
 // ---- unchanged behaviour for BTI-only (non-managed) variants
-test('non-managed: price is BTI MSRP x 0.99 (OneUp 116.99 -> 115.82)', () => {
+test('non-managed: price is BTI MSRP, no default discount (OneUp 116.99)', () => {
     const p = plan({ variant: variant({ price: '100.00', compareAtPrice: '100.00' }) });
-    assert.equal(p.pricing.price, '115.82');
+    assert.equal(p.pricing.price, '116.99');
     assert.equal(p.pricing.compareAt, '116.99');
     assert.equal(p.pricing.costOnly, false);
 });
@@ -96,14 +96,35 @@ test('non-managed: price_adjustment_percentage is honoured, sale gap is kept', (
     assert.equal(pct.pricing.price, '128.69');
     assert.equal(pct.pricing.compareAt, '128.69');
     const gap = plan({ variant: variant({ price: '100.00', compareAtPrice: '110.00' }) });
-    assert.equal(gap.pricing.price, '115.82');
-    assert.equal(gap.pricing.compareAt, '125.82');
+    assert.equal(gap.pricing.price, '116.99');
+    assert.equal(gap.pricing.compareAt, '116.99'); // the old "was" price (110) is no longer above the price
+    const kept = plan({ variant: variant({ price: '100.00', compareAtPrice: '130.00' }) });
+    assert.equal(kept.pricing.compareAt, '146.99');
 });
 test('non-managed: nothing to do when everything already matches', () => {
-    const p = plan({ variant: variant({ price: '115.82', compareAtPrice: '116.99', inventoryPolicy: 'CONTINUE' }) });
+    const p = plan({ variant: variant({ price: '116.99', compareAtPrice: '116.99', inventoryPolicy: 'CONTINUE' }) });
     assert.equal(p.policy, null);
     assert.equal(p.pricing, null);
 });
 test('no price update when BTI has no msrp or cost', () => {
     assert.equal(plan({ btiData: { available: 7, cost: 0, msrp: 0 } }).pricing, null);
+});
+
+// ---- never below MAP (Jerry, Oct 29)
+const mapPrice = (btiData, v) => plan({ btiData: { available: 7, cost: 10, ...btiData }, variant: variant({ price: '1.00', compareAtPrice: null, ...v }) }).pricing.price;
+test('MAP: price is the higher of MSRP and MAP; MAP of 0 or missing means MSRP', () => {
+    assert.equal(mapPrice({ msrp: 30, map: 30 }), '30.00');
+    assert.equal(mapPrice({ msrp: 30, map: 32 }), '32.00');
+    assert.equal(mapPrice({ msrp: 30, map: 25 }), '30.00');
+    assert.equal(mapPrice({ msrp: 30, map: 0 }), '30.00');
+    assert.equal(mapPrice({ msrp: 30 }), '30.00');
+});
+test('MAP: a negative price_adjustment_percentage cannot go under MAP; without MAP it still applies; a markup stays', () => {
+    assert.equal(mapPrice({ msrp: 24.99, map: 24.99 }, { priceAdjustmentPct: '-40' }), '24.99');
+    assert.equal(mapPrice({ msrp: 24.99, map: 0 }, { priceAdjustmentPct: '-40' }), '14.99');
+    assert.equal(mapPrice({ msrp: 100, map: 100 }, { priceAdjustmentPct: '2' }), '102.00');
+});
+test('MAP: the old 1% "sale" (price 0.99 x MSRP, compare-at MSRP) loses its badge', () => {
+    const p = plan({ btiData: { available: 7, cost: 10, msrp: 254.9, map: 254.9 }, variant: variant({ price: '252.35', compareAtPrice: '254.90' }) });
+    assert.deepEqual([p.pricing.price, p.pricing.compareAt], ['254.90', '254.90']);
 });

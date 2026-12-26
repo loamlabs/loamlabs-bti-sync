@@ -69,7 +69,7 @@ test('Watcher-owned OneUp variant beyond row 1,000 is skipped for price AND inve
     // before the fix: not in the list, BTI rewrites price (217.79) and could flip the policy
     const before = planVariant(input(oldSet.has(id)));
     assert.equal(oldSet.has(id), false);
-    assert.equal(before.pricing && before.pricing.price, '217.79');
+    assert.equal(before.pricing && before.pricing.price, '219.99');
     // after the fix: in the list, BTI does nothing at all (flag is not true)
     const after = planVariant(input(set.has(id)));
     assert.equal(set.has(id), true);

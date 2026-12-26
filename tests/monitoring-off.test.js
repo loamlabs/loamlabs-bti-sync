@@ -47,13 +47,13 @@ test('flag false, feed has the part with stock and a new price: still nothing wr
 test('flag ABSENT: behaviour unchanged (price written, policy follows stock)', () => {
     const p = planWith({});
     assert.equal(p.skip, null);
-    assert.equal(p.pricing.price, '115.82');   // msrp x 0.99
+    assert.equal(p.pricing.price, '116.99');   // msrp
     assert.equal(p.pricing.costOnly, false);
 });
 test('flag TRUE: behaviour unchanged', () => {
     const p = planWith({ productFlag: 'true', variantFlag: 'true' });
     assert.equal(p.skip, null);
-    assert.equal(p.pricing.price, '115.82');
+    assert.equal(p.pricing.price, '116.99');
 });
 test('flag absent and part missing from the feed on an unmanaged variant: still unlinked and denied (old behaviour)', () => {
     const p = planWith({ btiData: null });
