@@ -7,6 +7,7 @@ const util = require('util');
 const { planVariant, isRealPartNumber, isMonitoringOff } = require('../lib/plan-variant');
 const { fetchWatcherManagedSet } = require('../lib/watcher-managed');
 const { checkAuth } = require('../lib/auth');
+const { runPlans } = require('../lib/run-plans');
 const { checkFeed, FeedCheckError, readPreviousCount, recordCount } = require('../lib/feed-check');
 const { createClient } = require('@supabase/supabase-js');
 
@@ -15,6 +16,9 @@ const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_SER
 
 // A simple helper function to pause execution
 const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+
+// vercel.json gives the function 300 s; stop writing well before that so the report email still goes out.
+const WRITE_BUDGET_MS = 260 * 1000;
 
 // --- CONFIGURATION ---
 const {
@@ -41,6 +45,7 @@ module.exports = async (req, res) => {
     console.log(`[AUTH] ${auth.allowed ? (auth.ok ? 'allowed' : 'allowed (phase 1, not enforced)') : 'rejected'}: ${auth.reason}`);
     if (!auth.allowed) return res.status(auth.status).json({ error: auth.status === 503 ? 'NOT_CONFIGURED' : 'Unauthorized' });
 
+    const startedAt = Date.now();
     console.log("BTI full sync (inventory & price) function triggered...");
     const log = ["BTI Sync Started..."];
     let status = 200;
@@ -131,23 +136,16 @@ module.exports = async (req, res) => {
         log.push(`Feed check passed: ${btiDataMap.size} records (previous run: ${previousCount == null ? 'none recorded' : previousCount}), ${plannedUnlinks} planned unlinks.`);
         await recordCount(supabase, btiDataMap.size);
 
-        let updatesPerformedCount = 0;
-        log.push("Processing variants sequentially to respect API rate limits...");
+        log.push("Planning every variant, then writing stock changes first and prices second...");
 
         let skippedIgnoreCount = 0;
+        const items = [];
         for (const variant of shopifyVariants) {
-            const btiPartNumber = variant.btiPartNumber.value;
             const variantIdentifier = `${variant.product.title} - ${variant.title}`;
-            const numericVariantId = variant.id.split('/').pop();
-            const isManagedByWatcher = watcherManagedSet.has(numericVariantId);
-            const btiMonitorActive = variant.btiMonitor?.value === 'true';
-            let hasUpdateOccurred = false;
-
-            // All decisions live in lib/plan-variant.js (pure, unit tested). This loop only performs the planned writes.
+            // All decisions live in lib/plan-variant.js (pure, unit tested). The writes below only perform them.
             const plan = planFor(variant);
-
             if (plan.skip) {
-                if (!isRealPartNumber(btiPartNumber)) skippedIgnoreCount++;
+                if (!isRealPartNumber(variant.btiPartNumber.value)) skippedIgnoreCount++;
                 console.log(`[SKIP] ${variantIdentifier}: ${plan.skip}`);
                 continue;
             }
@@ -155,42 +153,49 @@ module.exports = async (req, res) => {
                 console.log(`[NOTICE] ${variantIdentifier}: ${plan.notice}`);
                 changesMade.notices.push({ name: variantIdentifier, text: plan.notice });
             }
-            if (plan.deleteNumber) {
-                await deleteMetafield(variant.id);
-                console.log(`[UNLINK] Deleted BTI part number ${btiPartNumber} from Shopify for ${variantIdentifier}.`);
-                changesMade.availability.push({ name: variantIdentifier, action: `Unlinked Discontinued BTI Part (${btiPartNumber})` });
-                hasUpdateOccurred = true;
-            }
-            if (plan.policy) {
-                await updateVariantInventoryPolicy(variant.id, plan.policy);
-                if (plan.availabilityText) changesMade.availability.push({ name: variantIdentifier, action: plan.availabilityText });
-                hasUpdateOccurred = true;
-            }
-            if (plan.pricing) {
-                const currentCost = variant.inventoryItem.unitCost ? parseFloat(variant.inventoryItem.unitCost.amount).toFixed(2) : null;
-                if (plan.pricing.costOnly) {
-                    await updateInventoryCost(variant.inventoryItem.id, plan.pricing.cost);
-                    changesMade.costOnly.push({ name: variantIdentifier, oldCost: currentCost, newCost: plan.pricing.cost });
-                } else {
-                    await updateVariantPricing(variant.id, plan.pricing.price, plan.pricing.compareAt, plan.pricing.cost, variant.inventoryItem.id);
-                    changesMade.pricing.push({
-                        name: variantIdentifier,
-                        oldPrice: variant.price, newPrice: plan.pricing.price,
-                        oldCompareAt: variant.compareAtPrice, newCompareAt: plan.pricing.compareAt,
-                        oldCost: currentCost, newCost: plan.pricing.cost
-                    });
-                }
-                hasUpdateOccurred = true;
-            }
+            items.push({ variant, plan });
+        }
 
-            if (hasUpdateOccurred) {
-                updatesPerformedCount++;
-                await sleep(550);
-            }
+        const name = (v) => `${v.product.title} - ${v.title}`;
+        const done = await runPlans({
+            items,
+            sleep,
+            outOfTime: () => Date.now() - startedAt > WRITE_BUDGET_MS,
+            write: {
+                deleteNumber: async (variant) => {
+                    await deleteMetafield(variant.id);
+                    console.log(`[UNLINK] Deleted BTI part number ${variant.btiPartNumber.value} from Shopify for ${name(variant)}.`);
+                    changesMade.availability.push({ name: name(variant), action: `Unlinked Discontinued BTI Part (${variant.btiPartNumber.value})` });
+                },
+                policy: async (variant, plan) => {
+                    await updateVariantInventoryPolicy(variant.id, plan.policy);
+                    if (plan.availabilityText) changesMade.availability.push({ name: name(variant), action: plan.availabilityText });
+                },
+                pricing: async (variant, plan) => {
+                    const currentCost = variant.inventoryItem.unitCost ? parseFloat(variant.inventoryItem.unitCost.amount).toFixed(2) : null;
+                    if (plan.pricing.costOnly) {
+                        await updateInventoryCost(variant.inventoryItem.id, plan.pricing.cost);
+                        changesMade.costOnly.push({ name: name(variant), oldCost: currentCost, newCost: plan.pricing.cost });
+                    } else {
+                        await updateVariantPricing(variant.id, plan.pricing.price, plan.pricing.compareAt, plan.pricing.cost, variant.inventoryItem.id);
+                        changesMade.pricing.push({
+                            name: name(variant),
+                            oldPrice: variant.price, newPrice: plan.pricing.price,
+                            oldCompareAt: variant.compareAtPrice, newCompareAt: plan.pricing.compareAt,
+                            oldCost: currentCost, newCost: plan.pricing.cost
+                        });
+                    }
+                },
+            },
+        });
+        if (done.leftStock + done.leftPrice > 0) {
+            const text = `The run reached its time limit: ${done.leftStock} stock changes and ${done.leftPrice} price or cost changes are still waiting. The next run picks them up.`;
+            log.push(text);
+            changesMade.notices.push({ name: 'Run not finished', text });
         }
         if (skippedIgnoreCount > 0) log.push(`Skipped ${skippedIgnoreCount} variants whose part number is blank or IGNORE (not treated as discontinued).`);
 
-        log.push(`All variants processed. ${updatesPerformedCount} updates were performed sequentially.`);
+        log.push(`${done.updated} variants were updated.`);
 
         const totalChanges = changesMade.availability.length + changesMade.pricing.length + changesMade.costOnly.length;
         const noticeCount = changesMade.notices.length;
