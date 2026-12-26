@@ -93,6 +93,7 @@ module.exports = async (req, res) => {
             available: parseInt(r.available, 10) || 0,
             cost: parseFloat(r.your_price) || 0,
             msrp: parseFloat(r.msrp) || 0,
+            map: parseFloat(r.map) || 0,
         }]));
         log.push(`Successfully parsed ${btiDataMap.size} items from BTI feed.`);
 
