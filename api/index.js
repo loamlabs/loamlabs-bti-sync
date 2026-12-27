@@ -8,6 +8,7 @@ const { planVariant, isRealPartNumber, isMonitoringOff } = require('../lib/plan-
 const { fetchWatcherManagedSet } = require('../lib/watcher-managed');
 const { checkAuth } = require('../lib/auth');
 const { runPlans } = require('../lib/run-plans');
+const { readPauseMs } = require('../lib/read-pause');
 const { checkFeed, FeedCheckError, readPreviousCount, recordCount } = require('../lib/feed-check');
 const { createClient } = require('@supabase/supabase-js');
 
@@ -287,7 +288,7 @@ async function getBtiLinkedShopifyVariants() {
         hasNextPage = pageData.pageInfo.hasNextPage;
         cursor = pageData.pageInfo.endCursor;
         if (hasNextPage) {
-            await sleep(1000); 
+            await sleep(readPauseMs(response.extensions?.cost?.throttleStatus));
         }
     } while (hasNextPage);
     return allVariants.filter(variant => variant.btiPartNumber && variant.btiPartNumber.value);
